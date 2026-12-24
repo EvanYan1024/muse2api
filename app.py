@@ -642,6 +642,7 @@ class VideoRequest(BaseModel):
     prompt: str
     model: str = "muse-video"
     duration: int | None = None
+    seconds: int | None = None
     # edit：按要求修改参考视频（不续拍）；extend：接着参考视频结尾往下拍；不填按描述自动判断
     video_mode: str | None = None
     size: str | None = None
@@ -869,7 +870,7 @@ def build_image_prompt(r: ImageRequest, kinds: list[str] | None = None) -> str:
         parts = [f"基于我本次上传附带的参考素材（{_describe_kinds(kinds)}；{_reference_legend(kinds)}；"
                  f"只使用本次上传的这些附件，各附件的用途以下面的描述为准）"
                  f"进行生图/编辑，输出一张图片：{r.prompt.strip()}"]
-    elif len(refs) > 1 and _REFERENCE_TOKEN.search(r.prompt):
+    elif has_ref and _REFERENCE_TOKEN.search(r.prompt):
         parts = [f"基于我本次上传附带的参考图片（{_reference_legend(kinds)}）进行生图/编辑：{r.prompt.strip()}"]
     elif has_ref:
         parts = [f"基于我本次上传附带的参考图片进行生图/编辑：{r.prompt.strip()}"]
@@ -895,6 +896,8 @@ def build_image_prompt(r: ImageRequest, kinds: list[str] | None = None) -> str:
 
     if has_ref and "image" in kinds:
         parts.append("【纯净画面要求】：彻底清除并去除参考图中的所有文字、水印、签名、角标及Logo标记（clean image without any watermark, text, or logo），输出绝对纯净无字画面")
+
+    parts.append("【直出要求】：请直接按上述要求一次生成并交付成品图片，严禁在生图前停下来核对细节冲突、反问定版或只输出版式选项等我确认")
 
     if r.extra:
         parts.append(r.extra)
@@ -1176,6 +1179,23 @@ def video_seconds(duration: int | None) -> int:
     return max(VIDEO_MIN_SECONDS, min(VIDEO_MAX_SECONDS, value))
 
 
+def default_video_timeout(duration: int | None, configured_timeout: int | None = None) -> int:
+    """按请求秒数动态分配单段视频生成时限（未显式传 req.timeout 时生效）：
+    - <=12s 短段：至少 420s（7 分钟），卡单快速换号；
+    - 13~20s 中段：至少 600s（10 分钟）；
+    - 21~30s 长段：至少 840s（14 分钟），避免 30s + 多参考图在 7~10 分钟渲染冲线前被误杀。
+    若管理员在环境变量显式把 MUSE2API_VIDEO_TIMEOUT 设得更高，则取两者较大值。"""
+    sec = video_seconds(duration)
+    if sec <= 12:
+        tier = 420
+    elif sec <= 20:
+        tier = 600
+    else:
+        tier = 840
+    base = int(configured_timeout or 0)
+    return max(tier, base) if base > 420 else tier
+
+
 def video_mode_instruction(mode: str | None, kinds: list[str]) -> str:
     """有参考视频时说明它的用途。官方指南：编辑要写明 Edit @Video1, do not continue it，否则常被当成续拍。"""
     if "video" not in kinds:
@@ -1200,7 +1220,7 @@ def build_video_prompt(r: VideoRequest, kinds: list[str] | None = None) -> str:
     user_prompt = r.prompt.strip()
     ar = (r.aspect_ratio or "").strip().lower()
     sz = (r.size or "").strip().lower()
-    dur = video_seconds(r.duration)
+    dur = video_seconds(r.duration if r.duration is not None else r.seconds)
     ratio = video_ratio(r.aspect_ratio, r.size)
     refs = _video_references(r)
     has_ref = bool(refs)
@@ -1211,10 +1231,11 @@ def build_video_prompt(r: VideoRequest, kinds: list[str] | None = None) -> str:
             f"基于我本次上传的参考素材（{_describe_kinds(kinds)}）生成视频"
             f"（{_reference_legend(kinds)}；只使用本次上传的这些附件，严禁使用历史素材；"
             "各附件的用途以下面的描述为准）")
-    elif len(refs) > 1 and _REFERENCE_TOKEN.search(user_prompt):
+    elif has_ref and _REFERENCE_TOKEN.search(user_prompt):
         reference_instruction = (
             f"基于我本次上传的 {len(refs)} 张参考图片生成视频（{_reference_legend(kinds)}；"
-            "各图片的用途以下面的描述为准，未说明时以第一张作为主要起始画面；严禁使用历史图片或其他图像）")
+            "各图片的用途以下面的描述为准（按分镜安排出场时机，严禁强行把参考图当作第0秒第一帧；仅在完全未说明时以第一张作为起始参考）；"
+            "严禁使用历史图片或其他图像）")
     elif len(refs) > 1:
         reference_instruction = (
             f"基于我本次上传的 {len(refs)} 张参考图片生成视频（以第一张作为主要起始画面，"
@@ -1227,7 +1248,8 @@ def build_video_prompt(r: VideoRequest, kinds: list[str] | None = None) -> str:
     mode_note = video_mode_instruction(r.video_mode, kinds)
     if mode_note:
         reference_instruction = f"{reference_instruction}；{mode_note}"
-    gen_word = "图生视频" if all(k == "image" for k in kinds) else "视频"
+    has_ref_token = bool(has_ref and _REFERENCE_TOKEN.search(user_prompt))
+    gen_word = "视频" if (has_ref_token or not all(k == "image" for k in kinds)) else "图生视频"
     is_vertical = ratio == "9:16"
 
     parts = []
@@ -1255,8 +1277,12 @@ def build_video_prompt(r: VideoRequest, kinds: list[str] | None = None) -> str:
 
     # 2026-12-13 起 muse 助手在会话没有 MuseGate 视频连接时会先问「要不要改用内置通道」，
     # 没人回答就一直不出片。这里直接给出授权，避免每次都卡在确认环节（引擎仍会自动点选项兜底）。
-    parts.append("通道要求：请直接使用 Muse 内置通道按上述 brief 生成并交付成品视频文件，"
-                 "无需再向我确认通道或 MuseGate 连接，也不要只记待生成清单")
+    parts.append(
+        "通道要求：请直接使用 Muse 内置通道按上述 brief 立即生成并交付成品视频文件，"
+        "无需再向我确认通道或 MuseGate 连接，也不要只记待生成清单；"
+        "直出执行铁律：严禁在生成前停下来核对台词字速、首帧冲突或向我反问定版，严禁只输出修正版选项等我回复确认——"
+        "若个别镜头台词略密或参考图在中后段镜头出场，请自行按分镜剧本顺畅微调语速与画面衔接，必须直接一次生成并交付视频"
+    )
     if r.resolution:
         parts.append(f"画质规格：{r.resolution}")
     if r.extra:
@@ -1983,7 +2009,8 @@ async def create_video(req: VideoRequest, _=Depends(auth)):
         ref_images, kinds = videos_first(ref_images, kinds)
 
     prompt = build_video_prompt(req, kinds)
-    timeout = req.timeout or CFG.video_timeout
+    req_dur = req.duration if req.duration is not None else req.seconds
+    timeout = req.timeout or default_video_timeout(req_dur, CFG.video_timeout)
     task = store.create_task("video", req.prompt)
     store.update_task(task["id"], api_prompt=prompt, queue_elapsed=0.0)
 
@@ -3558,6 +3585,9 @@ def _git(args: list[str], timeout: int = 30):
     import subprocess
     env = dict(os.environ)
     env["GIT_TERMINAL_PROMPT"] = "0"
+    # Windows 下服务由 pythonw.exe 运行，Git 子进程也必须显式隐藏窗口，
+    # 否则后台检查提交状态时会短暂弹出黑色终端窗口。
+    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
     return subprocess.run(
         ["git", "-c", f"safe.directory={BASE_DIR}", *args],
         cwd=BASE_DIR,
@@ -3565,6 +3595,7 @@ def _git(args: list[str], timeout: int = 30):
         text=True,
         timeout=timeout,
         env=env,
+        creationflags=creationflags,
     )
 
 

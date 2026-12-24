@@ -1758,7 +1758,11 @@ class MuseEngine:
                 if is_media_card:
                     media_att_cnt += 1
 
-            att = matching_atts[-1] if matching_atts else None
+            unseen_atts = [
+                a for a in matching_atts
+                if ((a.get("vSrc") if expect == "video" else None) or a.get("src") or "") not in baseline_sources
+            ]
+            att = (unseen_atts[-1] if unseen_atts else matching_atts[-1]) if matching_atts else None
             if att:
                 src = att.get("src") or ""
                 v_src = att.get("vSrc") or ""
@@ -1957,6 +1961,7 @@ class MuseEngine:
                                     f"Muse 媒体服务暂时不可用（上游过载/503），本次未生成媒体: {clean}")
                             if re.search(
                                     r"This message couldn['’]t be displayed|"
+                                    r"Message formatting couldn['’]t load|"
                                     r"\bScheduled\s+task\b|\bView\s+scheduled\s+task\b",
                                     cur_txt, re.I):
                                 raise MuseGenerationError(
@@ -2153,6 +2158,9 @@ class MuseEngine:
 
     # Require an actual exhaustion statement; a weekly allowance or a reset notice isn't one.
     _QUOTA_EXHAUSTED_WEEKLY_RE = re.compile(
+        r"\bvideo_weekly_budget_exhausted\b|"
+        r"\b(?:(?:video|media|generation)\s+)?limit\s+for\s+(?:the\s+)?(?:past|last|rolling)\s*7\s*days?\s+"
+        r"(?:(?:is|has\s+been)\s+)?(?:exhausted|reached|exceeded|used\s+up|depleted)\b|"
         r"\b(?:you(?:['’]ve| have)?|we(?:['’]ve| have)?)\s+(?:already\s+)?(?:reached|exceeded|used up)\s+"
         r"(?:your |the |our )?(?:weekly|7[- ]day) (?:video|media)(?: generation)? (?:limit|quota)\b|"
         r"\b(?:weekly|7[- ]day) (?:video|media)(?: generation)? (?:limit|quota)\s+"
@@ -2172,6 +2180,7 @@ class MuseEngine:
         r"(?:quota|allowance|credits?)\s*(?:for\s+(?:the\s+)?(?:past|last|rolling)\s*(?:24[\s-]*h(?:ours?)?|7\s*days?)\s*)?(?:is\s*|has\s*been\s*)?(?:exhausted|exceeded|reached|depleted|used\s*up)|"
         r"(?:(?:video|media|generation|token)\s+)?limit\s+for\s+(?:the\s+)?(?:past|last|rolling)\s*(?:24[\s-]*h(?:ours?)?|7\s*days?)\s*(?:is\s*|has\s*been\s*)?(?:exhausted|exceeded|reached|depleted|used\s*up)|"
         r"(?:video|media|generation|token)\s+limit\s*(?:is\s*|has\s*been\s*)?(?:exhausted|exceeded|reached|depleted|used\s*up)|"
+        r"\b(?:video|media|image)_(?:daily|weekly)_budget_exhausted\b|"
         r"out\s*of\s*(?:credits?|quota)|\btoken limit (?:reached|exceeded)\b)",
         re.I,
     )
@@ -2216,7 +2225,7 @@ class MuseEngine:
         r"配额|额度|限额|积分|上限|不支持|不允许|未获授权|拒绝|抱歉|违规|政策|安全|地区|国家|"
         r"无法|不能|未能|提示词|脚本|清单|计划|定时任务|自动重试|"
         r"quota|credits?\b|limit\s+reached|not\s+allowed|not\s+supported|\bpolicy\b|refus\w*|"
-        r"scheduled\s+task|this message couldn['’]t be displayed|"
+        r"scheduled\s+task|this message couldn['’]t be displayed|message formatting couldn['’]t load|"
         r"\bregion\b|\bcountry\b|\bsorry\b|\bunable\b|\bcannot\b|\bfailed\b|[？?]",
         re.I,
     )
@@ -2233,7 +2242,7 @@ class MuseEngine:
     _MEDIA_NEGATED_RE = re.compile(
         r"[?？]\s*$|(?:生成|撰写|制作)(?:了)?(?:视频|图片|图像)?(?:提示词|文案|脚本|清单|计划|标题)|"
         r"\b(?:generating|creating)\s+(?:(?:a|the|your|video|image)\s+){0,3}(?:prompt|script|plan|outline)\b|"
-        r"(?:scheduled\s+task|定时任务|自动重试|this message couldn['’]t be displayed)|"
+        r"(?:scheduled\s+task|定时任务|自动重试|this message couldn['’]t be displayed|message formatting couldn['’]t load)|"
         r"(?:不支持|不允许|未获授权|违规|not allowed|not supported|refused)|"
         r"(?:未|没(?:有)?|无法|不能|未能)[^。！？!?\n]{0,16}(?:生成|制作|提供|完成|交付)|"
         r"(?:生成|制作|渲染|处理)[^。！？!?\n]{0,12}(?:失败|未成功)|"
@@ -2546,18 +2555,23 @@ class MuseEngine:
       if(b.disabled||b.getAttribute('aria-disabled')==='true') return 'disabled';
       b.click(); return 'clicked';
     })(%s)"""
-    _VIEWER_IMG_JS = r"""(function(src, minW){
+    _PRE_VIEWER_IMGS_JS = (
+        "JSON.stringify([].slice.call(document.querySelectorAll('img')).map(function(m){"
+        "return m.currentSrc||m.src||'';}).filter(Boolean))"
+    )
+    _VIEWER_IMG_JS = r"""(function(src, minW, stale){
       var best=null;
       document.querySelectorAll('img').forEach(function(m){
         var s=m.currentSrc||m.src||'';
-        if(!s||s===src||!m.complete||!(m.naturalWidth>minW)) return;
-        if(m.closest('[data-testid^="hatch-chat-attachment-presentation-"]')) return;
+        if(!s||s===src||stale.indexOf(s)!==-1||!m.complete||!(m.naturalWidth>minW)) return;
+        // 只认查看器弹窗内新挂载的原图，排除用户多参考图气泡、聊天缩略图及侧栏预览（#100）
+        if(!m.closest('[role=dialog],[aria-modal=true],[data-hatch-media-lightbox]')) return;
+        if(m.closest('form,[class*=chat-user-bubble],[class*="group/msg"],[data-testid^="hatch-chat-attachment-presentation-"]')) return;
         var area=m.naturalWidth*m.naturalHeight;
-        if(!best||area>best.area) best={src:s,w:m.naturalWidth,h:m.naturalHeight,area:area,
-          dialog:!!m.closest('[role=dialog],[aria-modal=true]')};
+        if(!best||area>best.area) best={src:s,w:m.naturalWidth,h:m.naturalHeight,area:area,dialog:true};
       });
       return JSON.stringify(best);
-    })(%s, %s)"""
+    })(%s, %s, %s)"""
     _CLOSE_VIEWER_JS = (
         "(function(){var t=document.activeElement||document.body;"
         "['keydown','keyup'].forEach(function(k){t.dispatchEvent(new KeyboardEvent(k,"
@@ -2571,6 +2585,11 @@ class MuseEngine:
         if not src or not w or max(w, h) >= 1000:
             return None
         try:
+            stale_raw = self.page.js(self._PRE_VIEWER_IMGS_JS)
+            stale = json.loads(stale_raw) if stale_raw else []
+        except Exception:  # noqa: BLE001
+            stale = []
+        try:
             opened = self.page.js(self._OPEN_VIEWER_JS % json.dumps(src))
         except Exception as exc:  # noqa: BLE001
             opened = "error: %s" % type(exc).__name__
@@ -2582,7 +2601,7 @@ class MuseEngine:
         while time.time() < deadline:
             time.sleep(0.5)
             try:
-                raw = self.page.js(self._VIEWER_IMG_JS % (json.dumps(src), w))
+                raw = self.page.js(self._VIEWER_IMG_JS % (json.dumps(src), w, json.dumps(stale)))
                 cur = json.loads(raw) if raw else None
             except Exception:  # noqa: BLE001
                 cur = None
@@ -3057,8 +3076,12 @@ class MuseEngine:
                 if full:
                     try:
                         data, mime, url = self.extract_bytes(full["src"], expect=expect)
-                        out_w, out_h = full["w"], full["h"]
-                        log.info("取到原图 %sx%s（聊天里的缩略图 %sx%s）", full["w"], full["h"], att.get("w"), att.get("h"))
+                        if data and hashlib.sha256(data).hexdigest() in upload_hashes:
+                            log.warning("查看器原图命中参考素材哈希，丢弃查看器结果并回退读取成品卡片缩略图")
+                            data = mime = url = None
+                        else:
+                            out_w, out_h = full["w"], full["h"]
+                            log.info("取到原图 %sx%s（聊天里的缩略图 %sx%s）", full["w"], full["h"], att.get("w"), att.get("h"))
                     except Exception:  # noqa: BLE001
                         data = mime = url = None
                         log.warning("原图读取失败，改用缩略图")
