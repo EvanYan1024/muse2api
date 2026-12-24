@@ -269,7 +269,7 @@ with tempfile.TemporaryDirectory() as home:
     a1_obj["note"] = "⏳ 视频7天额度冷却至 12-26 00:00（24h已出 0 条）: 过去 7 天的视频 limit 已用完"
     a1_obj["checked_at"] = four_days_ago
     # Keepalive runs today (bumps checked_at to now)
-    app.store.update_keepalive(a1["id"], ok=True, note="会话正常 (VM: UNKNOWN)")
+    app.store.touch_keepalive(a1["id"], ok=True, note="会话正常 (VM: UNKNOWN)")
     assert a1_obj["checked_at"] >= now - 5
     assert a1_obj["note"].startswith("⏳ 视频"), f"keepalive should preserve active video cooldown note: {a1_obj['note']}"
     # Restart runs seed_video_history_from_tasks(): cooldown_until must stay strictly unchanged!
