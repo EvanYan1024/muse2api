@@ -282,4 +282,36 @@ with tempfile.TemporaryDirectory() as home:
     app.store.seed_video_history_from_tasks()
     assert a1_obj["video_cooldown_until"] == now - 60, f"expired cooldown was resurrected: {a1_obj['video_cooldown_until']}"
     print("PASS: keepalive + restart never extends active weekly cooldown or resurrects expired cooldown")
+
+    # 12. Startup seeding respects quota.weekly_reset instead of clobbering back to fts + 7 days,
+    #     and does not resurrect a weekly cooldown after weekly_reset has passed.
+    app.store.clear_video_cooldown(a1["id"])
+    a1_obj = app.store.get_account(a1["id"])
+    a1_obj["video_cooldown_cleared_at"] = 0
+    a1_obj["video_timestamps"] = []
+    future_reset = (_dt.datetime.now() + _dt.timedelta(days=2)).replace(hour=0, minute=0, second=0, microsecond=0)
+    future_reset_ts = int(future_reset.timestamp())
+    a1_obj["quota"] = {"weekly_reset": future_reset.strftime("%b %d, %Y")}
+    fail_ts = now - 3600
+    a1_obj["video_cooldown_until"] = future_reset_ts
+    a1_obj["video_cooldown_set_at"] = fail_ts
+    app.store.tasks = {
+        "t_weekly_with_reset": {
+            "kind": "video", "account": a1["id"], "status": "failed",
+            "created_at": fail_ts, "updated_at": fail_ts,
+            "error": "视频周额度已耗尽（恢复时间未知）: test",
+        },
+    }
+    app.store.seed_video_history_from_tasks()
+    assert a1_obj["video_cooldown_until"] == future_reset_ts, (
+        f"seed_video_history_from_tasks clobbered weekly_reset {future_reset_ts} -> {a1_obj['video_cooldown_until']}"
+    )
+    # Also verify after reset has naturally passed (even if quota.weekly_reset was already rolled forward)
+    a1_obj["video_cooldown_until"] = now - 30
+    a1_obj["video_cooldown_set_at"] = fail_ts
+    app.store.seed_video_history_from_tasks()
+    assert a1_obj["video_cooldown_until"] == now - 30, (
+        f"expired weekly_reset cooldown was resurrected: {a1_obj['video_cooldown_until']}"
+    )
+    print("PASS: startup seeding respects quota.weekly_reset and never resurrects expired weekly cooldowns")
 print("ALL VIDEO ROLLING COOLDOWN TESTS PASSED!")

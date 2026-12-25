@@ -441,6 +441,14 @@ class Store:
                 _write(self.cfg.accounts_file, self.accounts)
             return changed
 
+    def _weekly_cooldown_until(self, acc: dict, since_ts: int) -> int:
+        """Compute weekly cooldown deadline from since_ts, capped by a valid weekly_reset after since_ts."""
+        fallback = since_ts + self.VIDEO_WEEKLY_COOLDOWN_SEC
+        reset_ts = self._weekly_reset_ts(acc)
+        if reset_ts > since_ts:
+            return min(reset_ts, fallback)
+        return fallback
+
     def seed_video_history_from_tasks(self):
         """启动时从历史 tasks.json 自动回填各账号滚动 24h 视频次数与冷却状态。"""
         with _LOCK:
@@ -506,16 +514,18 @@ class Store:
                     is_weekly = weekly or (is_quota and self.is_weekly_video_quota_reason(err_txt))
                     is_hi_timeout = ("等待生成超时" in err_txt and len(merged) >= self.VIDEO_TIMEOUT_HIGH_USAGE)
                     if is_weekly and now - fts <= self.VIDEO_WEEKLY_COOLDOWN_SEC and fts > cleared_at:
-                        until = fts + self.VIDEO_WEEKLY_COOLDOWN_SEC
-                        if until > now and cur_until < until - 60:
-                            a["video_cooldown_until"] = int(until)
-                            a["video_cooldown_set_at"] = fts
-                            a["video_cooldown_reason"] = err_txt[:200]
-                            a["video_quota_streak"] = max(1, int(a.get("video_quota_streak") or 0))
-                            wake_str = self.format_cooldown_wake(int(until), now)
-                            a["note"] = f"⏳ 视频7天额度冷却至 {wake_str}（24h已出 {len(merged)} 条）: {err_txt[:130]}"
-                            cur_until = int(until)
-                            changed = True
+                        already_expired = (int(a.get("video_cooldown_set_at") or 0) >= fts and 0 < cur_until <= now)
+                        if not already_expired:
+                            until = self._weekly_cooldown_until(a, fts)
+                            if until > now and cur_until < until - 60:
+                                a["video_cooldown_until"] = int(until)
+                                a["video_cooldown_set_at"] = fts
+                                a["video_cooldown_reason"] = err_txt[:200]
+                                a["video_quota_streak"] = max(1, int(a.get("video_quota_streak") or 0))
+                                wake_str = self.format_cooldown_wake(int(until), now)
+                                a["note"] = f"⏳ 视频7天额度冷却至 {wake_str}（24h已出 {len(merged)} 条）: {err_txt[:130]}"
+                                cur_until = int(until)
+                                changed = True
                     elif now - fts <= 6 * 3600 and fts > cleared_at and cur_until <= now:
                         if is_quota or is_hi_timeout:
                             rolling_wake = (min(merged) + self.VIDEO_WINDOW_SEC + self.VIDEO_QUOTA_BUFFER_SEC) if merged else 0
@@ -542,7 +552,7 @@ class Store:
                     # 若在 cooldown_at 之后有成功视频，说明额度已恢复，不重复冷却
                     newest_ok = max(merged) if merged else 0
                     if newest_ok <= cooldown_at:
-                        until = cooldown_at + self.VIDEO_WEEKLY_COOLDOWN_SEC
+                        until = self._weekly_cooldown_until(a, cooldown_at)
                         if until > now and cur_until < until - 60:
                             a["video_cooldown_until"] = int(until)
                             a["video_cooldown_set_at"] = cooldown_at
