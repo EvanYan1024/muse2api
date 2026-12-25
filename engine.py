@@ -1988,8 +1988,9 @@ class MuseEngine:
 
     # ---------------- 视频查看器 / 通道选项 ----------------
     # 2026-12-13 起 muse 聊天里的视频附件只画封面（data-hatch-video-ready="false"，
-    # 里面只有 <img>），<video> 要点开查看器（role=dialog）才挂载。封面绝不能当成品交付，
-    # 所以这里点开查看器、等对话框里出现真正可播放的 <video> 再返回它的源。
+    # 里面只有 <img>），<video> 要点开查看器（role=dialog / data-hatch-media-lightbox）才挂载。
+    # 封面绝不能当成品交付，所以这里点开查看器、等查看器里出现真正可播放的 <video> 再返回它的源。
+    _VIEWER_CONTAINER_SEL = "[role=dialog],[aria-modal=true],[data-hatch-media-lightbox]"
     _OPEN_VIDEO_VIEWER_JS = r"""(function(src){
       var img=[...document.querySelectorAll('img')].find(function(m){return (m.currentSrc||m.src||'')===src;});
       if(!img) return 'no-poster';
@@ -1997,7 +1998,10 @@ class MuseEngine:
       var b=img.closest('button,[role=button]');
       if(!b||!box||!box.contains(b)) return 'no-button';
       if(b.disabled||b.getAttribute('aria-disabled')==='true') return 'disabled';
-      b.click(); return 'clicked';
+      try{ b.scrollIntoView({block:'center'}); }catch(e){}
+      var r=b.getBoundingClientRect();
+      b.click();
+      return JSON.stringify({state:'clicked', x:r.left+r.width/2, y:r.top+r.height/2});
     })(%s)"""
     _VIEWER_VIDEO_JS = r"""(function(stale){
       var best=null;
@@ -2005,8 +2009,9 @@ class MuseEngine:
         var srcEl=v.querySelector('source');
         var s=v.currentSrc||v.src||(srcEl&&(srcEl.src||srcEl.getAttribute('src')))||'';
         if(!s||stale.indexOf(s)!==-1) return;
-        // 只认查看器对话框里的视频：聊天缩略图和侧栏历史预览里的 <video> 都不算
-        if(!v.closest('[role=dialog],[aria-modal=true]')) return;
+        // 只认查看器弹窗/灯箱里的视频：聊天缩略图、用户上传区和侧栏历史预览里的 <video> 都不算
+        if(!v.closest('[role=dialog],[aria-modal=true],[data-hatch-media-lightbox]')) return;
+        if(v.closest('form,[class*=chat-user-bubble],[class*="group/msg"]')) return;
         if(!(v.videoWidth>0)||!(v.videoHeight>0)) return;
         if(!(v.duration>0)||!isFinite(v.duration)) return;
         var area=v.videoWidth*v.videoHeight;
@@ -2014,42 +2019,123 @@ class MuseEngine:
       });
       return JSON.stringify(best);
     })(%s)"""
-    _VIEWER_VIDEO_FALLBACK_JS = r"""(function(stale, poster){
+    _VIEWER_VIDEO_FALLBACK_JS = r"""(function(stale, poster, staleAll){
       var found=null;
-      document.querySelectorAll('[role=dialog] video,[aria-modal=true] video').forEach(function(v){
+      var sel='[role=dialog] video,[aria-modal=true] video,[data-hatch-media-lightbox] video';
+      document.querySelectorAll(sel).forEach(function(v){
+        if(v.closest('form,[class*=chat-user-bubble],[class*="group/msg"]')) return;
         var srcEl=v.querySelector('source');
         var s=v.currentSrc||v.src||(srcEl&&(srcEl.src||srcEl.getAttribute('src')))||'';
         if(!s||s===poster||stale.indexOf(s)!==-1) return;
-        if(!found) found={src:s,w:v.videoWidth||0,h:v.videoHeight||0};
+        if(!found) found={src:s,w:v.videoWidth||0,h:v.videoHeight||0,via:'viewer-video'};
       });
+      if(!found){
+        var dlSel='[role=dialog] a[href],[aria-modal=true] a[href],[data-hatch-media-lightbox] a[href]';
+        document.querySelectorAll(dlSel).forEach(function(a){
+          var s=a.href||a.getAttribute('href')||'';
+          if(!s||s===poster||stale.indexOf(s)!==-1) return;
+          var isVid=/\.(mp4|webm|mov)(\?|#|$)/i.test(s)||a.hasAttribute('download')||/download|下载/i.test(a.getAttribute('aria-label')||'');
+          if(isVid&&!found) found={src:s,w:0,h:0,via:'viewer-link'};
+        });
+      }
+      if(!found&&Array.isArray(staleAll)){
+        document.querySelectorAll('video').forEach(function(v){
+          if(v.closest('form,aside,nav,[role=img],[class*=chat-user-bubble],[class*="group/msg"]')) return;
+          var srcEl=v.querySelector('source');
+          var s=v.currentSrc||v.src||(srcEl&&(srcEl.src||srcEl.getAttribute('src')))||'';
+          if(!s||s===poster||stale.indexOf(s)!==-1||staleAll.indexOf(s)!==-1) return;
+          if(!found) found={src:s,w:v.videoWidth||0,h:v.videoHeight||0,via:'new-page-video'};
+        });
+      }
       return JSON.stringify(found);
-    })(%s, %s)"""
+    })(%s, %s, %s)"""
     _DIALOG_VIDEO_SRCS_JS = (
         "JSON.stringify([].slice.call(document.querySelectorAll("
-        "'[role=dialog] video,[aria-modal=true] video')).map(function(v){"
+        "'[role=dialog] video,[aria-modal=true] video,[data-hatch-media-lightbox] video')).map(function(v){"
         "var srcEl=v.querySelector('source');"
-        "return v.currentSrc||v.src||(srcEl&&(srcEl.src||srcEl.getAttribute('src')))||'';}))"
+        "return v.currentSrc||v.src||(srcEl&&(srcEl.src||srcEl.getAttribute('src')))||'';}).filter(Boolean))"
     )
+    _ALL_VIDEO_SRCS_JS = (
+        "JSON.stringify([].slice.call(document.querySelectorAll('video')).map(function(v){"
+        "var srcEl=v.querySelector('source');"
+        "return v.currentSrc||v.src||(srcEl&&(srcEl.src||srcEl.getAttribute('src')))||'';}).filter(Boolean))"
+    )
+    _VIEWER_DIAG_JS = r"""(function(){
+      var sel='[role=dialog],[aria-modal=true],[data-hatch-media-lightbox]';
+      var containers=[].slice.call(document.querySelectorAll(sel));
+      var viewerVideos=[];
+      var viewerButtons=[];
+      var viewerText='';
+      containers.forEach(function(c){
+        if(!viewerText) viewerText=(c.innerText||'').trim().replace(/\s+/g,' ').slice(0,300);
+        c.querySelectorAll('video').forEach(function(v){
+          var srcEl=v.querySelector('source');
+          viewerVideos.push({
+            src:(v.currentSrc||v.src||(srcEl&&(srcEl.src||srcEl.getAttribute('src')))||'').slice(0,120),
+            w:v.videoWidth||0, h:v.videoHeight||0, dur:isFinite(v.duration)?v.duration:null,
+            rs:v.readyState, ns:v.networkState, err:v.error?v.error.code:null
+          });
+        });
+        c.querySelectorAll('button,a,[role=button]').forEach(function(b){
+          if(viewerButtons.length>=20) return;
+          var lbl=(b.getAttribute('aria-label')||b.innerText||'').trim().replace(/\s+/g,' ').slice(0,80);
+          if(lbl) viewerButtons.push(lbl);
+        });
+      });
+      var allVideos=[].slice.call(document.querySelectorAll('video')).slice(0,10).map(function(v){
+        var srcEl=v.querySelector('source');
+        return {
+          src:(v.currentSrc||v.src||(srcEl&&(srcEl.src||srcEl.getAttribute('src')))||'').slice(0,120),
+          w:v.videoWidth||0, h:v.videoHeight||0, dur:isFinite(v.duration)?v.duration:null,
+          inViewer:!!v.closest(sel),
+          inAtt:!!v.closest('[data-testid^="hatch-chat-attachment-presentation-"]')
+        };
+      });
+      return JSON.stringify({
+        containers:containers.length,
+        viewerVideos:viewerVideos,
+        allVideos:allVideos,
+        viewerButtons:viewerButtons,
+        viewerText:viewerText
+      });
+    })()"""
 
     def _open_video_viewer(self, poster_src: str, timeout: float = 25.0) -> dict | None:
-        """点开视频封面，在查看器里等真正可播放的 <video>；超时若已有非旧视频源则回退直取，否则关掉查看器返回 None。"""
+        """点开视频封面，在查看器里等真正可播放的 <video>；超时若已有非旧视频源则回退直取，否则记录现场快照再关掉查看器返回 None。"""
         if not self.page:
             return None
-        # 上一个任务若残留了查看器，它里面的旧视频不算本次结果
+        # 上一个任务若残留了查看器，它里面的旧视频不算本次结果；同时记录点击前整页已有 <video>（如头像循环视频）
         try:
             stale_raw = self.page.js(self._DIALOG_VIDEO_SRCS_JS)
             stale = json.loads(stale_raw) if stale_raw else []
         except Exception:  # noqa: BLE001
             stale = []
         try:
-            opened = self.page.js(self._OPEN_VIDEO_VIEWER_JS % json.dumps(poster_src))
+            all_raw = self.page.js(self._ALL_VIDEO_SRCS_JS)
+            stale_all = json.loads(all_raw) if all_raw else None
+        except Exception:  # noqa: BLE001
+            stale_all = None
+        try:
+            opened_raw = self.page.js(self._OPEN_VIDEO_VIEWER_JS % json.dumps(poster_src))
         except Exception as exc:  # noqa: BLE001
-            opened = "error: %s" % type(exc).__name__
-        if opened != "clicked":
-            log.warning("视频附件只有封面，没能打开查看器（%s）", opened)
+            opened_raw = "error: %s" % type(exc).__name__
+        opened_state = opened_raw
+        click_xy = None
+        if isinstance(opened_raw, str) and opened_raw.startswith("{"):
+            try:
+                parsed = json.loads(opened_raw)
+                opened_state = parsed.get("state", "")
+                if parsed.get("x") is not None and parsed.get("y") is not None:
+                    click_xy = (float(parsed["x"]), float(parsed["y"]))
+            except Exception:  # noqa: BLE001
+                pass
+        if opened_state != "clicked":
+            log.warning("视频附件只有封面，没能打开查看器（%s）", opened_state)
             return None
         best, stable = None, 0
-        deadline = time.time() + timeout
+        real_clicked = False
+        t0 = time.time()
+        deadline = t0 + timeout
         while time.time() < deadline:
             time.sleep(0.5)
             try:
@@ -2057,29 +2143,63 @@ class MuseEngine:
                 cur = json.loads(raw) if raw else None
             except Exception:  # noqa: BLE001
                 cur = None
-            if not cur:
+            if cur:
+                if best and cur["src"] == best["src"]:
+                    stable += 1
+                else:
+                    best, stable = cur, 0
+                if stable >= 2:     # 同一个视频源稳定出现约 1 秒：已可取回
+                    break
                 continue
-            if best and cur["src"] == best["src"]:
-                stable += 1
-            else:
-                best, stable = cur, 0
-            if stable >= 2:     # 同一个视频源稳定出现约 1 秒：已可取回
-                break
+            # 若 JS .click() 1.5s 后根本没弹出任何查看器容器，补发一次真实 CDP 鼠标点击
+            if (not real_clicked and click_xy and time.time() - t0 >= 1.5
+                    and hasattr(self.page, "send")):
+                real_clicked = True
+                try:
+                    is_open = bool(self.page.js(self._DIALOG_OPEN_JS))
+                except Exception:  # noqa: BLE001
+                    is_open = True
+                if not is_open:
+                    log.info("视频查看器未响应 JS 点击，按坐标补发真实鼠标点击 (%.0f, %.0f)", click_xy[0], click_xy[1])
+                    try:
+                        for kind in ("mousePressed", "mouseReleased"):
+                            self.page.send("Input.dispatchMouseEvent",
+                                           {"type": kind, "x": click_xy[0], "y": click_xy[1],
+                                            "button": "left", "clickCount": 1})
+                    except Exception:  # noqa: BLE001
+                        pass
         if not best:
             fallback = None
             try:
-                fb_raw = self.page.js(self._VIEWER_VIDEO_FALLBACK_JS % (json.dumps(stale), json.dumps(poster_src)))
+                fb_raw = self.page.js(self._VIEWER_VIDEO_FALLBACK_JS % (
+                    json.dumps(stale), json.dumps(poster_src), json.dumps(stale_all)))
                 fallback = json.loads(fb_raw) if fb_raw else None
             except Exception:  # noqa: BLE001
                 fallback = None
             if fallback and fallback.get("src"):
-                log.warning("查看器里的 <video> 尚未就绪宽高/时长，回退直接提取视频源: %s",
-                            str(fallback["src"])[:80])
+                self._ensure_local().last_viewer_diag = None
+                log.warning("查看器里的 <video> 尚未就绪宽高/时长，回退直接提取视频源 (%s): %s",
+                            fallback.get("via") or "fallback", str(fallback["src"])[:80])
                 return {"src": fallback["src"], "w": int(fallback.get("w") or 0),
                         "h": int(fallback.get("h") or 0)}
+            # 在关闭查看器之前先抓一份现场诊断快照，避免 debug-viewer-fail.json 里 dialogs=0 丢失根因
+            diag = None
+            try:
+                diag_raw = self.page.js(self._VIEWER_DIAG_JS)
+                diag = json.loads(diag_raw) if diag_raw else None
+            except Exception:  # noqa: BLE001
+                diag = None
+            self._ensure_local().last_viewer_diag = diag
             self._close_viewer()
-            log.warning("查看器里没有出现可播放的视频，继续等待")
+            if isinstance(diag, dict):
+                log.warning("查看器里没有出现可播放的视频（containers=%d, viewerVideos=%d, allVideos=%d），继续等待",
+                            int(diag.get("containers") or 0),
+                            len(diag.get("viewerVideos") or []),
+                            len(diag.get("allVideos") or []))
+            else:
+                log.warning("查看器里没有出现可播放的视频，继续等待")
             return None
+        self._ensure_local().last_viewer_diag = None
         return best
 
     _BUILTIN_OPTION_JS = r"""(function(){
@@ -2618,13 +2738,13 @@ class MuseEngine:
         return best
 
     _CLOSE_VIEWER_BTN_JS = (
-        "(function(){var d=document.querySelector('[role=dialog],[aria-modal=true]');"
+        "(function(){var d=document.querySelector('[role=dialog],[aria-modal=true],[data-hatch-media-lightbox]');"
         "if(!d)return 'none';"
         "var b=d.querySelector('button[aria-label=\"Close\" i],button[aria-label*=\"close\" i],"
         "button[aria-label*=\"关闭\"]');"
         "if(!b)return 'no-button';b.click();return 'clicked';})()"
     )
-    _DIALOG_OPEN_JS = "!!document.querySelector('[role=dialog],[aria-modal=true]')"
+    _DIALOG_OPEN_JS = "!!document.querySelector('[role=dialog],[aria-modal=true],[data-hatch-media-lightbox]')"
 
     def _close_viewer(self):
         """关掉媒体查看器。
@@ -3168,10 +3288,20 @@ class MuseEngine:
                 "agentHtml:(()=>{var bs=[...document.querySelectorAll('div[class*=\"hatch-chat-groupable-bubble\"]')]"
                 ".filter(b=>/hatch-agent-bubble-bg/.test(b.className||''));"
                 "return bs.length?(bs[bs.length-1].outerHTML||'').slice(0,6000):'';})(),"
-                "dialogs:[...document.querySelectorAll('[role=dialog],[aria-modal=true]')].length,"
+                "dialogs:[...document.querySelectorAll('[role=dialog],[aria-modal=true],[data-hatch-media-lightbox]')].length,"
                 "tail:document.body.innerText.slice(-500)})")
+            payload = str(info)
+            viewer_diag = getattr(self._ensure_local(), "last_viewer_diag", None)
+            if viewer_diag is not None:
+                try:
+                    parsed = json.loads(payload)
+                    if isinstance(parsed, dict):
+                        parsed["viewerDiag"] = viewer_diag
+                        payload = json.dumps(parsed, ensure_ascii=False)
+                except Exception:  # noqa: BLE001
+                    pass
             with open(os.path.join(self.cfg.data_dir, f"debug-{tag}.json"), "w",
                       encoding="utf-8") as f:
-                f.write(str(info))
+                f.write(payload)
         except Exception:  # noqa: BLE001
             pass

@@ -116,3 +116,83 @@ with tempfile.TemporaryDirectory() as profile:
         else:
             raise AssertionError("Stuck video viewer waited for full 1800s timeout instead of breaking after 4 attempts")
 print("PASS: stuck video viewer breaks after 4 failures (~160s) with retryable MuseGenerationError instead of hanging 1800s")
+
+
+# 4. Real CDP mouse click fallback when JS .click() fails to open any dialog/lightbox container
+with tempfile.TemporaryDirectory() as profile:
+    clock = FakeClock()
+    sent_events = []
+    closed = []
+    e = engine_module.MuseEngine(SimpleNamespace(profile_dir=profile, data_dir=profile))
+    e._close_viewer = lambda: closed.append(clock.now)
+
+    def js_needs_real_click(script):
+        if "map(function(v)" in script:
+            return "[]"
+        if "no-poster" in script:
+            return json.dumps({"state": "clicked", "x": 412.5, "y": 530.0})
+        if script == engine_module.MuseEngine._DIALOG_OPEN_JS:
+            return bool(sent_events)
+        if "v.videoWidth>0" in script:
+            if len(sent_events) >= 2:
+                return json.dumps({"src": "blob:https://muse.ai/lightbox-vid", "w": 720, "h": 1280, "area": 921600, "dur": 18.0})
+            return "null"
+        return "null"
+
+    e.page = SimpleNamespace(
+        js=js_needs_real_click,
+        send=lambda method, params: sent_events.append((method, params)),
+    )
+    with patch.object(engine_module, "time", clock):
+        res = e._open_video_viewer("blob:https://muse.ai/poster-img", timeout=10.0)
+    assert res and res["src"] == "blob:https://muse.ai/lightbox-vid", res
+    assert [m for m, _ in sent_events] == ["Input.dispatchMouseEvent", "Input.dispatchMouseEvent"], sent_events
+    assert [p["type"] for _, p in sent_events] == ["mousePressed", "mouseReleased"], sent_events
+    assert closed == [], closed
+print("PASS: viewer dispatches real CDP mouse click when JS click does not open lightbox")
+
+
+# 5. Pre-close viewer diagnostics are captured before _close_viewer() and included in debug-viewer-fail.json
+with tempfile.TemporaryDirectory() as profile:
+    clock = FakeClock()
+    events = []
+    e = engine_module.MuseEngine(SimpleNamespace(profile_dir=profile, data_dir=profile))
+    e._close_viewer = lambda: events.append("close")
+
+    def js_diag(script):
+        if "viewerVideos" in script:
+            events.append("diag")
+            return json.dumps({
+                "containers": 1,
+                "viewerVideos": [{"src": "", "w": 0, "h": 0, "dur": None, "rs": 0, "ns": 3, "err": 4}],
+                "allVideos": [],
+                "viewerButtons": ["Download", "Close"],
+                "viewerText": "media-generation-dragon-af1.mp4",
+            })
+        if "map(function(v)" in script:
+            return "[]"
+        if "no-poster" in script:
+            return json.dumps({"state": "clicked", "x": 100, "y": 200})
+        if "agentHtml" in script:
+            return json.dumps({"atts": [], "buttons": [], "agentHtml": "", "dialogs": 0, "tail": ""})
+        return "null"
+
+    e.page = SimpleNamespace(js=js_diag)
+    with patch.object(engine_module, "time", clock):
+        res = e._open_video_viewer("blob:https://muse.ai/poster-img", timeout=2.0)
+    assert res is None
+    assert events == ["diag", "close"], f"Diagnostic snapshot must run BEFORE _close_viewer(): {events}"
+    e._debug_dump("viewer-fail")
+    dumped = json.loads((Path(profile) / "debug-viewer-fail.json").read_text(encoding="utf-8"))
+    assert dumped["viewerDiag"]["containers"] == 1, dumped
+    assert dumped["viewerDiag"]["viewerButtons"] == ["Download", "Close"], dumped
+print("PASS: pre-close viewer diagnostics captured before closing and written into debug-viewer-fail.json")
+
+
+# 6. Lightbox container selector parity across all viewer JS snippets
+for name in ("_VIEWER_VIDEO_JS", "_VIEWER_VIDEO_FALLBACK_JS", "_DIALOG_VIDEO_SRCS_JS",
+             "_CLOSE_VIEWER_BTN_JS", "_DIALOG_OPEN_JS", "_VIEWER_DIAG_JS"):
+    val = getattr(engine_module.MuseEngine, name)
+    assert "data-hatch-media-lightbox" in val, f"{name} missing data-hatch-media-lightbox"
+assert "staleAll" in engine_module.MuseEngine._VIEWER_VIDEO_FALLBACK_JS
+print("PASS: all viewer JS selectors include [data-hatch-media-lightbox] and new-page-video fallback")
